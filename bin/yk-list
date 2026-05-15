@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+
+# shellcheck source=../lib/common.sh
+source "$REPO_ROOT/lib/common.sh"
+
+# shellcheck source=../lib/registry.sh
+source "$REPO_ROOT/lib/registry.sh"
+
+usage() {
+    cat <<'EOF'
+Usage: yk-list
+
+List locally registered YubiKey-backed SSH identities.
+
+Reads:
+  ~/.config/ssh-yubikit/key-registry.tsv
+
+Shows:
+  serial
+  label
+  keyfile status
+  pubfile status
+  whether the matching YubiKey is currently inserted
+EOF
+}
+
+case "${1:-}" in
+    -h|--help)
+        usage
+        exit 0
+        ;;
+    "")
+        ;;
+    *)
+        printf 'ERROR: unknown argument: %s\n' "$1" >&2
+        usage >&2
+        exit 64
+        ;;
+esac
+
+registry="$(yubikit_registry_path)"
+
+if [[ ! -f "$registry" ]]; then
+    cat <<EOF
+No key registry found.
+
+Expected:
+  $registry
+
+Create one with:
+  yk-enroll --label NAME
+EOF
+    exit 0
+fi
+
+yubikit_registry_validate_header
+
+ykman_available=0
+inserted_serials=""
+
+if command -v ykman >/dev/null 2>&1; then
+    ykman_available=1
+    inserted_serials="$(ykman list --serials 2>/dev/null | sed '/^[[:space:]]*$/d' || true)"
+else
+    yubikit_warn "ykman not found; inserted status will be unknown"
+fi
+
+is_inserted() {
+    local serial="${1:-}"
+
+    if [[ "$ykman_available" -eq 0 ]]; then
+        printf 'unknown'
+        return 0
+    fi
+
+    if grep -qxF "$serial" <<<"$inserted_serials"; then
+        printf 'yes'
+    else
+        printf 'no'
+    fi
+}
+
+file_status() {
+    local path="${1:-}"
+    local expanded
+
+    expanded="$(yubikit_expand_path "$path")"
+
+    if [[ -f "$expanded" ]]; then
+        printf 'yes'
+    else
+        printf 'no'
+    fi
+}
+
+printf '%-14s %-24s %-8s %-8s %-9s %s\n' \
+    "SERIAL" "LABEL" "KEYFILE" "PUBFILE" "PRESENT" "KEY PATH"
+
+printf '%-14s %-24s %-8s %-8s %-9s %s\n' \
+    "------" "-----" "-------" "-------" "--------" "--------"
+
+while IFS=$'\t' read -r serial label keyfile pubfile type comment; do
+    [[ -n "${serial:-}" ]] || continue
+    [[ "$serial" == "serial" ]] && continue
+    [[ "$serial" =~ ^[[:space:]]*# ]] && continue
+
+    printf '%-14s %-24s %-8s %-8s %-9s %s\n' \
+        "$serial" \
+        "$label" \
+        "$(file_status "$keyfile")" \
+        "$(file_status "$pubfile")" \
+        "$(is_inserted "$serial")" \
+        "$keyfile"
+done < "$registry"

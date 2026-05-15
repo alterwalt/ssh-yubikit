@@ -1,0 +1,223 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+
+# shellcheck source=../lib/common.sh
+source "$REPO_ROOT/lib/common.sh"
+
+# shellcheck source=../lib/registry.sh
+source "$REPO_ROOT/lib/registry.sh"
+
+usage() {
+    cat <<'EOF'
+Usage: yk-enroll --label NAME [options]
+
+Enroll an inserted YubiKey as an OpenSSH security-key SSH identity and
+register the resulting local credential stub in ssh-yubikit's key registry.
+
+Required:
+  --label NAME        Human-readable identity label.
+
+Options:
+  --keyfile PATH      Override default keyfile path.
+                      Default: ~/.ssh/id_ed25519_sk_<safe_label>
+
+  --registry PATH     Override registry path.
+                      Default: ~/.config/ssh-yubikit/key-registry.tsv
+
+  --public-out DIR    Copy the generated public key to DIR/<label>.pub.
+
+  --comment TEXT      Registry comment.
+                      Default: empty
+
+  --force             Allow replacement of an existing local credential stub.
+
+  --no-add            Do not run ssh-add after enrollment.
+
+  -h, --help          Show this help.
+
+Security note:
+  For non-resident OpenSSH security-key credentials, the private key file is
+  a local credential stub. Re-running enrollment with the same YubiKey and
+  label does not recreate the same stub; it creates a new credential.
+
+  This command refuses to overwrite existing keyfiles unless --force is used.
+EOF
+}
+
+die_keyfile_exists() {
+    local keyfile="$1"
+
+    cat >&2 <<EOF
+ERROR: keyfile already exists:
+  $keyfile
+
+Refusing to overwrite an existing OpenSSH security-key credential stub.
+
+For non-resident security-key credentials, this file is the local handle
+to a specific credential created on the YubiKey. Re-running enrollment with
+the same YubiKey and label does not recreate the same stub; it creates a new
+credential.
+
+Choose a different label/keyfile, or use --force only if you intentionally
+want to replace this local credential stub.
+EOF
+
+    exit 1
+}
+
+label=""
+keyfile=""
+registry_override=""
+public_out=""
+comment=""
+force=0
+add_to_agent=1
+
+while [[ "$#" -gt 0 ]]; do
+    case "$1" in
+        --label)
+            [[ -n "${2:-}" ]] || yubikit_die "--label requires a value"
+            label="$2"
+            shift 2
+            ;;
+        --keyfile)
+            [[ -n "${2:-}" ]] || yubikit_die "--keyfile requires a value"
+            keyfile="$2"
+            shift 2
+            ;;
+        --registry)
+            [[ -n "${2:-}" ]] || yubikit_die "--registry requires a value"
+            registry_override="$2"
+            shift 2
+            ;;
+        --public-out)
+            [[ -n "${2:-}" ]] || yubikit_die "--public-out requires a value"
+            public_out="$2"
+            shift 2
+            ;;
+        --comment)
+            [[ -n "${2:-}" ]] || yubikit_die "--comment requires a value"
+            comment="$2"
+            shift 2
+            ;;
+        --force)
+            force=1
+            shift
+            ;;
+        --no-add)
+            add_to_agent=0
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            printf 'ERROR: unknown argument: %s\n' "$1" >&2
+            usage >&2
+            exit 64
+            ;;
+    esac
+done
+
+[[ -n "$label" ]] || {
+    usage >&2
+    exit 64
+}
+
+if [[ -n "$registry_override" ]]; then
+    export YUBIKIT_REGISTRY="$registry_override"
+fi
+
+yubikit_require_cmd ssh-keygen
+
+if [[ "$add_to_agent" -eq 1 ]]; then
+    yubikit_require_cmd ssh-add
+fi
+
+if [[ ! -x "$REPO_ROOT/bin/yk-detect" ]]; then
+    yubikit_die "yk-detect not found or not executable: $REPO_ROOT/bin/yk-detect"
+fi
+
+serial="$("$REPO_ROOT/bin/yk-detect" --one)"
+
+safe_label="$(yubikit_safe_label "$label")"
+
+if [[ -z "$keyfile" ]]; then
+    keyfile="~/.ssh/id_ed25519_sk_${safe_label}"
+fi
+
+pubfile="${keyfile}.pub"
+
+keyfile_expanded="$(yubikit_expand_path "$keyfile")"
+pubfile_expanded="$(yubikit_expand_path "$pubfile")"
+
+ssh_dir="$(dirname "$keyfile_expanded")"
+yubikit_ensure_dir "$ssh_dir" 700
+
+if [[ -e "$keyfile_expanded" || -e "$pubfile_expanded" ]]; then
+    if [[ "$force" -eq 0 ]]; then
+        die_keyfile_exists "$keyfile"
+    fi
+
+    yubikit_warn "--force enabled; replacing existing credential stub:"
+    yubikit_warn "  $keyfile"
+    rm -f "$keyfile_expanded" "$pubfile_expanded"
+fi
+
+yubikit_info "enrolling YubiKey serial: $serial"
+yubikit_info "label: $label"
+yubikit_info "keyfile: $keyfile"
+yubikit_info "public key: $pubfile"
+yubikit_info "touch the YubiKey if prompted"
+
+ssh-keygen -t ed25519-sk -f "$keyfile_expanded" -C "$label"
+
+chmod 600 "$keyfile_expanded"
+chmod 644 "$pubfile_expanded"
+
+yubikit_registry_upsert \
+    "$serial" \
+    "$label" \
+    "$keyfile" \
+    "$pubfile" \
+    "ed25519-sk" \
+    "$comment"
+
+if [[ -n "$public_out" ]]; then
+    public_out_expanded="$(yubikit_expand_path "$public_out")"
+    yubikit_ensure_dir "$public_out_expanded" 700
+
+    public_copy="${public_out_expanded}/${safe_label}.pub"
+    cp "$pubfile_expanded" "$public_copy"
+    chmod 644 "$public_copy"
+
+    yubikit_info "copied public key to: $public_copy"
+fi
+
+if [[ "$add_to_agent" -eq 1 ]]; then
+    if [[ -z "${SSH_AUTH_SOCK:-}" ]]; then
+        yubikit_warn "SSH_AUTH_SOCK is not set; skipping ssh-add"
+    else
+        yubikit_info "adding key to ssh-agent"
+        ssh-add "$keyfile_expanded"
+    fi
+fi
+
+cat <<EOF
+
+Enrollment complete.
+
+Registered:
+  serial:  $serial
+  label:   $label
+  keyfile: $keyfile
+  pubfile: $pubfile
+
+Check with:
+  yk-list
+EOF
+
