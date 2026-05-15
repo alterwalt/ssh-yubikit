@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+
+# shellcheck source=../lib/common.sh
+source "$REPO_ROOT/lib/common.sh"
+
+usage() {
+    cat <<'EOF'
+Usage: yk-detect [--one] [--quiet]
+
+Detect inserted YubiKeys using ykman.
+
+Options:
+  --one     Require exactly one detected YubiKey and print only that serial.
+  --quiet   Suppress error messages.
+  -h, --help
+           Show this help.
+EOF
+}
+
+require_one=0
+quiet=0
+
+for arg in "$@"; do
+    case "$arg" in
+        --one) require_one=1 ;;
+        --quiet) quiet=1 ;;
+        -h|--help) usage; exit 0 ;;
+        *)
+            echo "ERROR: unknown argument: $arg" >&2
+            usage >&2
+            exit 64
+            ;;
+    esac
+done
+
+err() {
+    if [[ "$quiet" -eq 0 ]]; then
+        echo "ERROR: $*" >&2
+    fi
+}
+
+if ! command -v ykman >/dev/null 2>&1; then
+    err "ykman not found"
+    exit 2
+fi
+
+mapfile -t serials < <(ykman list --serials 2>/dev/null | sed '/^[[:space:]]*$/d')
+
+if [[ "${#serials[@]}" -eq 0 ]]; then
+    err "no YubiKey detected"
+    exit 1
+fi
+
+if [[ "$require_one" -eq 1 && "${#serials[@]}" -ne 1 ]]; then
+    err "expected exactly one YubiKey, found ${#serials[@]}"
+    printf '%s\n' "${serials[@]}" >&2
+    exit 3
+fi
+
+printf '%s\n' "${serials[@]}"
+

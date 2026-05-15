@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+
+# Registry helpers for ssh-yubikit.
+#
+# Registry format:
+#
+#   serial<TAB>label<TAB>keyfile<TAB>pubfile<TAB>type<TAB>comment
+#
+# Default path:
+#
+#   ~/.config/ssh-yubikit/key-registry.tsv
+#
+# This file should only contain registry/table logic.
+# It should not call ykman, ssh-keygen, ssh-add, or ssh.
+
+# shellcheck source=common.sh
+source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/common.sh"
+
+YUBIKIT_REGISTRY_HEADER=$'serial\tlabel\tkeyfile\tpubfile\ttype\tcomment'
+
+yubikit_registry_init() {
+    local registry
+    registry="$(yubikit_registry_path)"
+
+    yubikit_ensure_dir "$(dirname "$registry")" 700
+
+    if [[ ! -f "$registry" ]]; then
+        printf '%s\n' "$YUBIKIT_REGISTRY_HEADER" > "$registry"
+        chmod 600 "$registry"
+        return 0
+    fi
+
+    yubikit_registry_validate_header
+}
+
+yubikit_registry_require() {
+    local registry
+    registry="$(yubikit_registry_path)"
+
+    [[ -f "$registry" ]] || yubikit_die "registry not found: $registry"
+
+    yubikit_registry_validate_header
+}
+
+yubikit_registry_validate_header() {
+    local registry header
+    registry="$(yubikit_registry_path)"
+
+    [[ -f "$registry" ]] || yubikit_die "registry not found: $registry"
+
+    IFS= read -r header < "$registry" || yubikit_die "registry is empty: $registry"
+
+    if [[ "$header" != "$YUBIKIT_REGISTRY_HEADER" ]]; then
+        yubikit_die "invalid registry header in $registry"
+    fi
+}
+
+yubikit_registry_find_by_serial() {
+    local serial="${1:-}"
+    local registry
+
+    [[ -n "$serial" ]] || yubikit_die "missing serial"
+
+    registry="$(yubikit_registry_path)"
+    yubikit_registry_require
+
+    awk -F '\t' -v serial="$serial" '
+        NR == 1 { next }
+        $1 == serial { print }
+    ' "$registry"
+}
+
+yubikit_registry_find_by_label() {
+    local label="${1:-}"
+    local registry
+
+    [[ -n "$label" ]] || yubikit_die "missing label"
+
+    registry="$(yubikit_registry_path)"
+    yubikit_registry_require
+
+    awk -F '\t' -v label="$label" '
+        NR == 1 { next }
+        $2 == label { print }
+    ' "$registry"
+}
+
+yubikit_registry_has_serial() {
+    local serial="${1:-}"
+
+    [[ -n "$serial" ]] || yubikit_die "missing serial"
+
+    [[ -n "$(yubikit_registry_find_by_serial "$serial")" ]]
+}
+
+yubikit_registry_has_label() {
+    local label="${1:-}"
+
+    [[ -n "$label" ]] || yubikit_die "missing label"
+
+    [[ -n "$(yubikit_registry_find_by_label "$label")" ]]
+}
+
+yubikit_registry_upsert() {
+    local serial="${1:-}"
+    local label="${2:-}"
+    local keyfile="${3:-}"
+    local pubfile="${4:-}"
+    local type="${5:-ed25519-sk}"
+    local comment="${6:-}"
+    local registry tmp
+
+    [[ -n "$serial" ]] || yubikit_die "missing serial"
+    [[ -n "$label" ]] || yubikit_die "missing label"
+    [[ -n "$keyfile" ]] || yubikit_die "missing keyfile"
+    [[ -n "$pubfile" ]] || yubikit_die "missing pubfile"
+    [[ -n "$type" ]] || yubikit_die "missing type"
+
+    registry="$(yubikit_registry_path)"
+
+    yubikit_registry_init
+
+    tmp="$(mktemp "${registry}.tmp.XXXXXX")"
+
+    awk -F '\t' -v OFS='\t' \
+        -v serial="$serial" \
+        -v label="$label" \
+        -v keyfile="$keyfile" \
+        -v pubfile="$pubfile" \
+        -v type="$type" \
+        -v comment="$comment" '
+        NR == 1 {
+            print
+            next
+        }
+
+        $1 == serial || $2 == label {
+            if (!updated) {
+                print serial, label, keyfile, pubfile, type, comment
+                updated = 1
+            }
+            next
+        }
+
+        {
+            print
+        }
+
+        END {
+            if (!updated) {
+                print serial, label, keyfile, pubfile, type, comment
+            }
+        }
+    ' "$registry" > "$tmp"
+
+    mv "$tmp" "$registry"
+    chmod 600 "$registry"
+}
+
+yubikit_registry_print_rows() {
+    local registry
+    registry="$(yubikit_registry_path)"
+
+    yubikit_registry_require
+
+    awk -F '\t' '
+        NR == 1 { next }
+        NF == 0 { next }
+        /^[[:space:]]*#/ { next }
+        { print }
+    ' "$registry"
+}

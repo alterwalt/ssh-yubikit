@@ -1,0 +1,3 @@
+serial	label	keyfile	pubfile	type	comment
+00000000	example-primary	~/.ssh/id_ed25519_sk_example_primary	~/.ssh/id_ed25519_sk_example_primary.pub	ed25519-sk	example primary YubiKey
+00000001	example-backup	~/.ssh/id_ed25519_sk_example_backup	~/.ssh/id_ed25519_sk_example_backup.pub	ed25519-sk	example backup YubiKey
