@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+
+# shellcheck source=../lib/common.sh
+source "$REPO_ROOT/lib/common.sh"
+
+yubikit_require_cmd ssh
+
+agent_ensure="$SCRIPT_DIR/yk-agent-ensure"
+if [[ ! -x "$agent_ensure" ]]; then
+    yubikit_die "yk-agent-ensure not found or not executable: $agent_ensure"
+fi
+
+"$agent_ensure"
+exec ssh "$@"
