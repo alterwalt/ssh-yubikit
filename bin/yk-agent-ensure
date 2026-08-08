@@ -1,0 +1,183 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+
+# shellcheck source=../lib/common.sh
+source "$REPO_ROOT/lib/common.sh"
+
+# shellcheck source=../lib/registry.sh
+source "$REPO_ROOT/lib/registry.sh"
+
+usage() {
+    cat <<'EOF'
+Usage: yk-agent-ensure
+
+Attempt to load every currently inserted, registered YubiKey-backed OpenSSH
+identity into the existing ssh-agent. Exit successfully when at least one is
+confirmed available.
+
+This command requires SSH_AUTH_SOCK to identify a reachable ssh-agent. It does
+not start an agent automatically.
+EOF
+}
+
+case "${1:-}" in
+    -h|--help)
+        usage
+        exit 0
+        ;;
+    "")
+        ;;
+    *)
+        printf 'ERROR: unknown argument: %s\n' "$1" >&2
+        usage >&2
+        exit 64
+        ;;
+esac
+
+yubikit_require_cmd ssh-add
+yubikit_require_cmd ssh-keygen
+
+if [[ -z "${SSH_AUTH_SOCK:-}" ]]; then
+    yubikit_die "SSH_AUTH_SOCK is not set; start or connect to ssh-agent and export SSH_AUTH_SOCK"
+fi
+
+agent_keys=""
+refresh_agent_keys() {
+    local output=""
+    local status
+
+    if output="$(LC_ALL=C ssh-add -L 2>&1)"; then
+        agent_keys="$output"
+        return 0
+    else
+        status="$?"
+    fi
+
+    if [[ "$status" -eq 1 ]]; then
+        agent_keys=""
+        return 0
+    fi
+
+    printf 'ERROR: unable to use the ssh-agent referenced by SSH_AUTH_SOCK\n' >&2
+    printf 'Check that ssh-agent is running and SSH_AUTH_SOCK is exported correctly.\n' >&2
+    if [[ -n "$output" ]]; then
+        printf 'ssh-add: %s\n' "$output" >&2
+    fi
+    return 1
+}
+
+refresh_agent_keys || exit 1
+
+detect="$REPO_ROOT/bin/yk-detect"
+if [[ ! -x "$detect" ]]; then
+    yubikit_die "yk-detect not found or not executable: $detect"
+fi
+
+detected_output=""
+if ! detected_output="$("$detect")"; then
+    yubikit_die "YubiKey hardware discovery failed"
+fi
+
+mapfile -t detected_serials <<< "$detected_output"
+
+yubikit_registry_require
+
+agent_has_identity() {
+    local public_type="${1:-}"
+    local public_blob="${2:-}"
+
+    awk -v public_type="$public_type" -v public_blob="$public_blob" '
+        $1 == public_type && $2 == public_blob {
+            found = 1
+            exit
+        }
+
+        END {
+            exit !found
+        }
+    ' <<< "$agent_keys"
+}
+
+matching_identities=0
+failed_identities=0
+usable_identities=0
+
+for detected_serial in "${detected_serials[@]}"; do
+    while IFS=$'\t' read -r serial label keyfile pubfile _; do
+        [[ -n "${serial:-}" ]] || continue
+
+        matching_identities=$((matching_identities + 1))
+
+        keyfile_expanded="$(yubikit_expand_path "$keyfile")"
+        pubfile_expanded="$(yubikit_expand_path "$pubfile")"
+
+        if [[ ! -f "$keyfile_expanded" ]]; then
+            yubikit_warn "credential stub not found for registered identity '$label': $keyfile_expanded"
+            failed_identities=$((failed_identities + 1))
+            continue
+        fi
+
+        if [[ ! -f "$pubfile_expanded" ]]; then
+            yubikit_warn "public key not found for registered identity '$label': $pubfile_expanded"
+            failed_identities=$((failed_identities + 1))
+            continue
+        fi
+
+        if ! ssh-keygen -l -f "$pubfile_expanded" >/dev/null 2>&1; then
+            yubikit_warn "invalid public key for registered identity '$label': $pubfile_expanded"
+            failed_identities=$((failed_identities + 1))
+            continue
+        fi
+
+        public_type=""
+        public_blob=""
+        IFS=$' \t' read -r public_type public_blob _ < "$pubfile_expanded" || true
+
+        if [[ -z "$public_type" || -z "$public_blob" ]]; then
+            yubikit_warn "invalid public key for registered identity '$label': $pubfile_expanded"
+            failed_identities=$((failed_identities + 1))
+            continue
+        fi
+
+        if agent_has_identity "$public_type" "$public_blob"; then
+            usable_identities=$((usable_identities + 1))
+            yubikit_info "identity already loaded: $label"
+            continue
+        fi
+
+        yubikit_info "adding identity to ssh-agent: $label"
+        if ! ssh-add "$keyfile_expanded"; then
+            yubikit_warn "ssh-add failed for registered identity '$label': $keyfile_expanded"
+            failed_identities=$((failed_identities + 1))
+            continue
+        fi
+
+        refresh_agent_keys || exit 1
+
+        if ! agent_has_identity "$public_type" "$public_blob"; then
+            yubikit_warn "ssh-add succeeded but identity was not found in ssh-agent: $label"
+            failed_identities=$((failed_identities + 1))
+            continue
+        fi
+
+        usable_identities=$((usable_identities + 1))
+        yubikit_info "identity loaded: $label"
+    done < <(yubikit_registry_find_by_serial "$detected_serial")
+done
+
+if [[ "$matching_identities" -eq 0 ]]; then
+    yubikit_die "no currently inserted YubiKey is registered on this machine"
+fi
+
+if [[ "$usable_identities" -eq 0 ]]; then
+    yubikit_die "no inserted registered YubiKey identity is usable through ssh-agent"
+fi
+
+if [[ "$failed_identities" -ne 0 ]]; then
+    yubikit_warn "$failed_identities registered identity attempt(s) failed; continuing with $usable_identities usable identity or identities"
+fi
+
+yubikit_info "$usable_identities inserted registered identity or identities available through ssh-agent"
