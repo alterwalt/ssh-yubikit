@@ -1,0 +1,413 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+
+# shellcheck source=../lib/common.sh
+source "$REPO_ROOT/lib/common.sh"
+
+# shellcheck source=../lib/registry.sh
+source "$REPO_ROOT/lib/registry.sh"
+
+usage() {
+    cat <<'EOF'
+Usage: yk-register --label LABEL [options] KEYFILE
+
+Adopt an existing YubiKey-backed OpenSSH security-key credential into the
+local ssh-yubikit registry. This command never creates or modifies credential
+files.
+
+Required:
+  --label LABEL      Registry label. It is normalized to a safe label.
+  KEYFILE            Existing OpenSSH security-key credential stub.
+
+Options:
+  --pubfile PATH     Public key path. Default: <KEYFILE>.pub
+  --registry PATH    Registry path override.
+  --comment TEXT     Optional registry comment.
+  -h, --help         Show this help.
+
+Exactly one YubiKey must be inserted. The live proof confirms that an
+available FIDO authenticator can sign with the credential, but the signature
+does not contain a YubiKey serial. For the strongest serial association,
+remove other FIDO authenticators before registering.
+
+Existing registry associations are never replaced.
+EOF
+}
+
+usage_error() {
+    printf 'ERROR: %s\n' "$*" >&2
+    usage >&2
+    exit 64
+}
+
+validate_argument_text() {
+    local name="${1:-argument}"
+    local value="${2:-}"
+
+    case "$value" in
+        *$'\t'*|*$'\n'*|*$'\r'*)
+            usage_error "$name must not contain tabs or newlines"
+            ;;
+    esac
+}
+
+validate_stored_path() {
+    local name="${1:-path}"
+    local stored="${2:-}"
+    local expanded
+
+    [[ -n "$stored" ]] || usage_error "$name must not be empty"
+    validate_argument_text "$name" "$stored"
+
+    expanded="$(yubikit_expand_path "$stored")"
+    [[ "$expanded" == /* ]] || usage_error "$name must be absolute or begin with ~/"
+}
+
+label_input=""
+keyfile=""
+pubfile=""
+registry_override=""
+comment=""
+parse_options=1
+
+while [[ "$#" -gt 0 ]]; do
+    if [[ "$parse_options" -eq 1 ]]; then
+        case "$1" in
+            --label)
+                [[ -n "${2:-}" ]] || usage_error "--label requires a value"
+                label_input="$2"
+                shift 2
+                continue
+                ;;
+            --pubfile)
+                [[ -n "${2:-}" ]] || usage_error "--pubfile requires a value"
+                pubfile="$2"
+                shift 2
+                continue
+                ;;
+            --registry)
+                [[ -n "${2:-}" ]] || usage_error "--registry requires a value"
+                registry_override="$2"
+                shift 2
+                continue
+                ;;
+            --comment)
+                [[ -n "${2:-}" ]] || usage_error "--comment requires a value"
+                comment="$2"
+                shift 2
+                continue
+                ;;
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            --)
+                parse_options=0
+                shift
+                continue
+                ;;
+            -*)
+                usage_error "unknown argument: $1"
+                ;;
+        esac
+    fi
+
+    [[ -z "$keyfile" ]] || usage_error "exactly one KEYFILE is required"
+    keyfile="$1"
+    shift
+done
+
+[[ -n "$label_input" ]] || usage_error "--label is required"
+[[ -n "$keyfile" ]] || usage_error "KEYFILE is required"
+
+if ! label="$(yubikit_safe_label "$label_input")"; then
+    usage >&2
+    exit 64
+fi
+
+if [[ "$label" != "$label_input" ]]; then
+    yubikit_info "normalized label: $label"
+fi
+
+if [[ -z "$pubfile" ]]; then
+    pubfile="${keyfile}.pub"
+fi
+
+validate_stored_path "KEYFILE" "$keyfile"
+validate_stored_path "PUBFILE" "$pubfile"
+validate_argument_text "--registry" "$registry_override"
+validate_argument_text "--comment" "$comment"
+
+if [[ -n "$registry_override" ]]; then
+    export YUBIKIT_REGISTRY="$registry_override"
+fi
+
+yubikit_require_cmd ssh-keygen
+yubikit_require_cmd mktemp
+
+detect="$REPO_ROOT/bin/yk-detect"
+if [[ ! -x "$detect" ]]; then
+    yubikit_die "yk-detect not found or not executable: $detect"
+fi
+
+if serial="$("$detect" --one)"; then
+    :
+else
+    detect_status="$?"
+    if [[ "$detect_status" -eq 3 ]]; then
+        yubikit_warn "leave only the intended YubiKey inserted, then try again"
+    fi
+    exit "$detect_status"
+fi
+
+keyfile_expanded="$(yubikit_expand_path "$keyfile")"
+pubfile_expanded="$(yubikit_expand_path "$pubfile")"
+
+if [[ ! -f "$keyfile_expanded" || ! -r "$keyfile_expanded" ]]; then
+    yubikit_die "credential stub is not a readable regular file: $keyfile_expanded"
+fi
+
+if [[ ! -f "$pubfile_expanded" || ! -r "$pubfile_expanded" ]]; then
+    yubikit_die "public key is not a readable regular file: $pubfile_expanded"
+fi
+
+if ! fingerprint_output="$(ssh-keygen -l -E sha256 -f "$pubfile_expanded" 2>/dev/null)"; then
+    yubikit_die "invalid OpenSSH public key: $pubfile_expanded"
+fi
+
+mapfile -t fingerprint_lines <<< "$fingerprint_output"
+if [[ "${#fingerprint_lines[@]}" -ne 1 ]]; then
+    yubikit_die "public key file must contain exactly one key: $pubfile_expanded"
+fi
+
+public_type=""
+public_blob=""
+IFS=$' \t' read -r public_type public_blob _ < "$pubfile_expanded" || true
+
+if [[ -z "$public_type" || -z "$public_blob" ]]; then
+    yubikit_die "invalid OpenSSH public key: $pubfile_expanded"
+fi
+
+if ! derived_identity="$(ssh-keygen -y -f "$keyfile_expanded")"; then
+    yubikit_die "unable to read OpenSSH credential stub: $keyfile_expanded"
+fi
+
+derived_type=""
+derived_blob=""
+IFS=$' \t' read -r derived_type derived_blob _ <<< "$derived_identity"
+
+case "$derived_type" in
+    sk-ssh-ed25519@openssh.com)
+        registry_type="ed25519-sk"
+        ;;
+    sk-ecdsa-sha2-nistp256@openssh.com)
+        registry_type="ecdsa-sk"
+        ;;
+    *)
+        yubikit_die "credential is not a supported OpenSSH security-key credential: ${derived_type:-unknown}"
+        ;;
+esac
+
+if [[ "$derived_type" != "$public_type" || "$derived_blob" != "$public_blob" ]]; then
+    yubikit_die "credential stub and public key do not identify the same key"
+fi
+
+fingerprint=""
+IFS=$' \t' read -r _ fingerprint _ <<< "${fingerprint_lines[0]}"
+[[ -n "$fingerprint" ]] || yubikit_die "unable to determine public-key fingerprint"
+
+yubikit_registry_validate_field "serial" "$serial"
+yubikit_registry_validate_field "label" "$label"
+yubikit_registry_validate_field "keyfile" "$keyfile"
+yubikit_registry_validate_field "pubfile" "$pubfile"
+yubikit_registry_validate_field "type" "$registry_type"
+yubikit_registry_validate_field "comment" "$comment" 0
+
+parse_existing_row() {
+    local row="${1:-}"
+    local field_count rest
+
+    field_count="$(awk -F '\t' 'NR == 1 { print NF }' <<< "$row")"
+    [[ "$field_count" -eq 6 ]] || yubikit_die "malformed colliding registry row"
+
+    rest="$row"
+    existing_serial="${rest%%$'\t'*}"
+    rest="${rest#*$'\t'}"
+    existing_label="${rest%%$'\t'*}"
+    rest="${rest#*$'\t'}"
+    existing_keyfile="${rest%%$'\t'*}"
+    rest="${rest#*$'\t'}"
+    existing_pubfile="${rest%%$'\t'*}"
+    rest="${rest#*$'\t'}"
+    existing_type="${rest%%$'\t'*}"
+    existing_comment="${rest#*$'\t'}"
+
+    yubikit_registry_validate_field "serial" "$existing_serial"
+    yubikit_registry_validate_field "label" "$existing_label"
+    yubikit_registry_validate_field "keyfile" "$existing_keyfile"
+    yubikit_registry_validate_field "pubfile" "$existing_pubfile"
+    yubikit_registry_validate_field "type" "$existing_type"
+    yubikit_registry_validate_field "comment" "$existing_comment" 0
+}
+
+read_existing_public_identity() {
+    local stored_pubfile="${1:-}"
+    local expanded_pubfile
+
+    expanded_pubfile="$(yubikit_expand_path "$stored_pubfile")"
+    if [[ ! -f "$expanded_pubfile" || ! -r "$expanded_pubfile" ]]; then
+        yubikit_die "existing registry row references an unreadable public key: $stored_pubfile"
+    fi
+
+    if ! ssh-keygen -l -f "$expanded_pubfile" >/dev/null 2>&1; then
+        yubikit_die "existing registry row references an invalid public key: $stored_pubfile"
+    fi
+
+    existing_public_type=""
+    existing_public_blob=""
+    IFS=$' \t' read -r existing_public_type existing_public_blob _ < "$expanded_pubfile" || true
+
+    if [[ -z "$existing_public_type" || -z "$existing_public_blob" ]]; then
+        yubikit_die "existing registry row has an uninspectable public identity"
+    fi
+}
+
+registry="$(yubikit_registry_path)"
+exact_registration=0
+serial_rows=()
+label_rows=()
+
+if [[ -e "$registry" ]]; then
+    yubikit_registry_validate_header
+    mapfile -t serial_rows < <(yubikit_registry_find_by_serial "$serial")
+    mapfile -t label_rows < <(yubikit_registry_find_by_label "$label")
+
+    if [[ "${#serial_rows[@]}" -gt 1 || "${#label_rows[@]}" -gt 1 ]]; then
+        yubikit_die "registry contains duplicate serial or label rows; repair it before registering"
+    fi
+
+    if [[ "${#serial_rows[@]}" -eq 1 ]]; then
+        serial_row="${serial_rows[0]}"
+        parse_existing_row "$serial_row"
+        read_existing_public_identity "$existing_pubfile"
+
+        if [[ "$existing_serial" == "$serial" &&
+              "$existing_label" == "$label" &&
+              "$existing_keyfile" == "$keyfile" &&
+              "$existing_pubfile" == "$pubfile" &&
+              "$existing_type" == "$registry_type" &&
+              "$existing_public_type" == "$public_type" &&
+              "$existing_public_blob" == "$public_blob" ]]; then
+            exact_registration=1
+        else
+            yubikit_die "YubiKey serial $serial is already registered with different identity or metadata"
+        fi
+    fi
+
+    if [[ "${#label_rows[@]}" -eq 1 ]]; then
+        label_row="${label_rows[0]}"
+        if [[ "$exact_registration" -eq 0 ]]; then
+            parse_existing_row "$label_row"
+            read_existing_public_identity "$existing_pubfile"
+            yubikit_die "registry label '$label' is already associated with YubiKey serial $existing_serial"
+        fi
+
+        if [[ "$label_row" != "${serial_rows[0]}" ]]; then
+            yubikit_die "registry contains inconsistent serial and label rows; repair it before registering"
+        fi
+    fi
+fi
+
+proof_dir=""
+cleanup_proof() {
+    local status="$?"
+
+    trap - EXIT
+    if [[ -n "$proof_dir" ]]; then
+        rm -f -- \
+            "$proof_dir/challenge" \
+            "$proof_dir/challenge.sig" \
+            "$proof_dir/allowed-signers"
+        rmdir -- "$proof_dir" 2>/dev/null || true
+    fi
+    exit "$status"
+}
+
+trap cleanup_proof EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+umask 077
+proof_dir="$(mktemp -d "${TMPDIR:-/tmp}/ssh-yubikit-register.XXXXXX")"
+challenge_file="$proof_dir/challenge"
+signature_file="${challenge_file}.sig"
+allowed_signers_file="$proof_dir/allowed-signers"
+proof_namespace="ssh-yubikit-register"
+
+printf 'ssh-yubikit registration proof\nserial=%s\nlabel=%s\nprocess=%s\n' \
+    "$serial" "$label" "$$" > "$challenge_file"
+printf 'yk-register %s %s\n' "$public_type" "$public_blob" > "$allowed_signers_file"
+
+yubikit_info "proving credential with YubiKey serial: $serial"
+yubikit_info "touch the YubiKey and enter its PIN if prompted"
+
+if ! ssh-keygen -Y sign \
+    -f "$keyfile_expanded" \
+    -n "$proof_namespace" \
+    "$challenge_file"; then
+    yubikit_die "credential signing proof failed; registry was not changed"
+fi
+
+if [[ ! -f "$signature_file" ]]; then
+    yubikit_die "credential signing proof did not produce a signature"
+fi
+
+if ! ssh-keygen -Y verify \
+    -f "$allowed_signers_file" \
+    -I "yk-register" \
+    -n "$proof_namespace" \
+    -s "$signature_file" \
+    < "$challenge_file" >/dev/null; then
+    yubikit_die "credential signature verification failed; registry was not changed"
+fi
+
+if [[ "$exact_registration" -eq 1 ]]; then
+    cat <<EOF
+
+Credential already registered and live proof succeeded.
+
+Registered:
+  serial:      $serial
+  label:       $label
+  keyfile:     $keyfile
+  pubfile:     $pubfile
+  type:        $registry_type
+  fingerprint: $fingerprint
+EOF
+    exit 0
+fi
+
+yubikit_registry_insert \
+    "$serial" \
+    "$label" \
+    "$keyfile" \
+    "$pubfile" \
+    "$registry_type" \
+    "$comment"
+
+cat <<EOF
+
+Existing credential registered successfully.
+
+Registered:
+  serial:      $serial
+  label:       $label
+  keyfile:     $keyfile
+  pubfile:     $pubfile
+  type:        $registry_type
+  fingerprint: $fingerprint
+EOF

@@ -144,7 +144,14 @@ fi
 
 serial="$("$REPO_ROOT/bin/yk-detect" --one)"
 
-safe_label="$(yubikit_safe_label "$label")"
+requested_label="$label"
+label="$(yubikit_safe_label "$requested_label")"
+
+if [[ "$label" != "$requested_label" ]]; then
+    yubikit_info "normalized label: $label"
+fi
+
+safe_label="$label"
 
 if [[ -z "$keyfile" ]]; then
     keyfile="~/.ssh/id_ed25519_sk_${safe_label}"
@@ -154,6 +161,23 @@ pubfile="${keyfile}.pub"
 
 keyfile_expanded="$(yubikit_expand_path "$keyfile")"
 pubfile_expanded="$(yubikit_expand_path "$pubfile")"
+
+yubikit_registry_validate_field "serial" "$serial"
+yubikit_registry_validate_field "label" "$label"
+yubikit_registry_validate_field "keyfile" "$keyfile"
+yubikit_registry_validate_field "pubfile" "$pubfile"
+yubikit_registry_validate_field "type" "ed25519-sk"
+yubikit_registry_validate_field "comment" "$comment" 0
+
+yubikit_registry_init
+
+if yubikit_registry_has_serial "$serial"; then
+    yubikit_die "YubiKey serial already registered: $serial; registry replacement is not supported"
+fi
+
+if yubikit_registry_has_label "$label"; then
+    yubikit_die "registry label already exists: $label; registry replacement is not supported"
+fi
 
 ssh_dir="$(dirname "$keyfile_expanded")"
 yubikit_ensure_dir "$ssh_dir" 700
@@ -179,7 +203,7 @@ ssh-keygen -t ed25519-sk -f "$keyfile_expanded" -C "$label"
 chmod 600 "$keyfile_expanded"
 chmod 644 "$pubfile_expanded"
 
-yubikit_registry_upsert \
+yubikit_registry_insert \
     "$serial" \
     "$label" \
     "$keyfile" \
@@ -220,4 +244,3 @@ Registered:
 Check with:
   yk-list
 EOF
-

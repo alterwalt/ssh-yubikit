@@ -111,6 +111,7 @@ ssh-yubikit/
 │   ├── ssh-yk
 │   ├── yk-detect
 │   ├── yk-enroll
+│   ├── yk-register
 │   ├── yk-list
 │   ├── yk-agent-ensure
 │   └── ssh-yubikit-doctor
@@ -164,6 +165,31 @@ Expected result:
 ```
 
 The private key stub remains local. The public key may optionally be copied into a public or private repo.
+
+### `yk-register`
+
+Adopt an existing OpenSSH security-key credential stub without generating or
+modifying credential state.
+
+Expected use:
+
+```bash
+yk-register \
+    --label <username>-primary \
+    ~/.ssh/id_ed25519_sk_existing
+```
+
+`yk-register` requires exactly one inserted YubiKey. It validates that the
+stub and public key describe the same OpenSSH SK identity, then performs and
+verifies a live signature before inserting the registry row. PIN and touch
+prompts come directly from OpenSSH.
+
+The live signature proves that an available FIDO authenticator can execute
+the credential, but it does not contain the YubiKey serial. Remove other FIDO
+authenticators during registration for the strongest serial association.
+
+Existing serial or label associations are never replaced. `yk-enroll` creates
+a new credential; `yk-register` only adopts one that already exists.
 
 ### `yk-list`
 
@@ -374,6 +400,7 @@ Each primitive should have one job.
 ```text
 yk-detect         detects inserted hardware
 yk-enroll         creates and registers a local identity
+yk-register       proves and registers an existing local identity
 yk-agent-ensure   ensures a registered identity is usable by ssh-agent
 ssh-yk            runs ssh after agent preparation
 doctor            reports broken assumptions
