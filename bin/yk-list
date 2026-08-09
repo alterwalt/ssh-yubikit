@@ -59,23 +59,23 @@ fi
 
 yubikit_registry_validate_header
 
-ykman_available=0
-inserted_serials=""
+detect="$REPO_ROOT/bin/yk-detect"
+if [[ ! -x "$detect" ]]; then
+    yubikit_die "yk-detect not found or not executable: $detect"
+fi
 
-if command -v ykman >/dev/null 2>&1; then
-    ykman_available=1
-    inserted_serials="$(ykman list --serials 2>/dev/null | sed '/^[[:space:]]*$/d' || true)"
+inserted_serials=""
+if inserted_serials="$("$detect" --quiet)"; then
+    :
 else
-    yubikit_warn "ykman not found; inserted status will be unknown"
+    detect_status="$?"
+    if [[ "$detect_status" -ne 1 ]]; then
+        yubikit_die "YubiKey hardware discovery failed (yk-detect exited $detect_status)"
+    fi
 fi
 
 is_inserted() {
     local serial="${1:-}"
-
-    if [[ "$ykman_available" -eq 0 ]]; then
-        printf 'unknown'
-        return 0
-    fi
 
     if grep -qxF "$serial" <<<"$inserted_serials"; then
         printf 'yes'

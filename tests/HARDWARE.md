@@ -13,10 +13,14 @@ non-resident OpenSSH security-key credential. Do not enroll or regenerate it.
    modes.
 2. Leave exactly the intended YubiKey inserted. For the strongest association,
    make other FIDO authenticators unavailable.
-3. Set a temporary registry path and run:
+3. Set a registry path inside a private temporary directory and run from the
+   source checkout:
 
    ```bash
-   yk-register --label smoke-test --registry "$temporary_registry" "$existing_sk_stub"
+   ./bin/yk-register \
+       --label smoke-test \
+       --registry "$temporary_registry" \
+       "$existing_sk_stub"
    ```
 
 4. Complete the normal PIN/touch interaction and confirm the sign/verify proof
@@ -28,14 +32,14 @@ non-resident OpenSSH security-key credential. Do not enroll or regenerate it.
 
 ## Agent integration
 
-Start an isolated temporary `ssh-agent`, export its `SSH_AUTH_SOCK` and
-`SSH_AGENT_PID`, and point ssh-yubikit at a temporary registry containing the
-existing credential registration. Then:
+Start an isolated temporary `ssh-agent` and export its `SSH_AUTH_SOCK` and
+`SSH_AGENT_PID`. Use the same temporary registry that received the existing
+credential registration. Then, from the source checkout:
 
 ```bash
-yk-agent-ensure
+YUBIKIT_REGISTRY="$temporary_registry" ./bin/yk-agent-ensure
 ssh-add -L
-yk-agent-ensure
+YUBIKIT_REGISTRY="$temporary_registry" ./bin/yk-agent-ensure
 ```
 
 The first ensure should load and confirm the identity; the second should report
@@ -47,7 +51,7 @@ With that isolated agent still active, avoid a network connection while
 checking transparent OpenSSH execution:
 
 ```bash
-ssh-yk -G localhost
+YUBIKIT_REGISTRY="$temporary_registry" ./bin/ssh-yk -G localhost
 ```
 
 The wrapper should prepare the identity and then print OpenSSH's effective
