@@ -5,7 +5,7 @@ Portable shell tooling for enrolling, registering, and using YubiKey-backed Open
 `ssh-yubikit` is intended to make YubiKey-backed SSH usage repeatable, portable, and easy to rebuild from a fresh system. The core model is simple:
 
 ```text
-bootstrap -> clone -> stow -> enroll -> use
+bootstrap -> clone -> install -> enroll -> use
 ```
 
 The base toolkit is shell-first and built around small primitives. Higher-level host provisioning, discovery, overlays, and connection helpers can be layered on top without making the foundation fragile.
@@ -50,7 +50,7 @@ The project is built around three kinds of state.
 
 ### Public framework
 
-The public repo contains reusable code, templates, documentation, and default stow modules.
+The public repo contains reusable code, templates, documentation, and installation tooling.
 
 It should not contain private key stubs or machine-local registration data.
 
@@ -58,9 +58,10 @@ Example:
 
 ```text
 ssh-yubikit/
+├── install.sh
+├── install/
 ├── bin/
 ├── lib/
-├── stow/
 ├── templates/
 ├── docs/
 └── README.md
@@ -107,6 +108,9 @@ Proposed initial layout:
 
 ```text
 ssh-yubikit/
+├── install.sh
+├── install/
+│   └── launcher.sh
 ├── bin/
 │   ├── ssh-yk
 │   ├── yk-detect
@@ -119,12 +123,6 @@ ssh-yubikit/
 │   ├── yubikit-common.sh
 │   ├── yubikit-registry.sh
 │   └── yubikit-agent.sh
-├── stow/
-│   └── client/
-│       ├── .local/
-│       │   └── bin/
-│       └── .ssh/
-│           └── config.d/
 ├── templates/
 │   ├── key-registry.tsv.example
 │   └── ssh-config-yubikeys.conf.example
@@ -321,41 +319,71 @@ Base dependencies:
 - `openssh`
 - `ykman`
 - `git`
-- `stow`
 
 Optional dependencies may be added by higher-level components.
 
 Fedora example:
 
 ```bash
-sudo dnf install git stow openssh-clients yubikey-manager
+sudo dnf install git openssh-clients yubikey-manager
 ```
 
 Debian example:
 
 ```bash
-sudo apt install git stow openssh-client yubikey-manager
+sudo apt install git openssh-client yubikey-manager
 ```
 
 Arch example:
 
 ```bash
-sudo pacman -S git stow openssh yubikey-manager
+sudo pacman -S git openssh yubikey-manager
 ```
+
+## Installation
+
+Install the toolkit for the current user:
+
+```bash
+./install.sh
+```
+
+This installs public commands under `~/.local/bin` and a package-owned runtime
+under `~/.local/libexec/ssh-yubikit`. If `~/.local/bin` is not on `PATH`, the
+installer prints a warning and an example of adding it manually; it never
+modifies shell startup files.
+
+Use a different prefix when needed:
+
+```bash
+./install.sh --prefix "/path/to/custom prefix"
+```
+
+Rerun the same command to update the installed program files. Existing
+registry data, OpenSSH credential stubs, public keys, and SSH configuration
+are not changed. Use the same `--prefix` value for updates and uninstall.
+
+Remove only the managed program files with:
+
+```bash
+./install.sh --uninstall
+```
+
+Uninstall does not remove the registry under `~/.config/ssh-yubikit`, files
+under `~/.ssh`, or ssh-agent state.
 
 ## Fresh install workflow
 
 Example client setup:
 
 ```bash
-sudo dnf install git stow openssh-clients yubikey-manager
+sudo dnf install git openssh-clients yubikey-manager
 
 git clone https://github.com/<user>/ssh-yubikit.git ~/src/ssh-yubikit
 cd ~/src/ssh-yubikit
 
-stow -d stow -t ~ client
+./install.sh
 
-ssh-yubikit-doctor
 yk-enroll --label <username>-primary
 yk-list
 yk-agent-ensure
