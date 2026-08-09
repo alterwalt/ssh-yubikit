@@ -372,6 +372,18 @@ Remove only the managed program files with:
 Uninstall does not remove the registry under `~/.config/ssh-yubikit`, files
 under `~/.ssh`, or ssh-agent state.
 
+## Testing
+
+Run the regression suite directly from the source checkout:
+
+```bash
+./tests/run
+```
+
+The normal suite uses isolated temporary state and does not require a YubiKey.
+Optional physical YubiKey checks are documented in
+[`tests/HARDWARE.md`](tests/HARDWARE.md).
+
 ## Fresh install workflow
 
 Example client setup:

@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export LC_ALL=C
+
+TEST_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+
+tests=("$TEST_DIR"/test-*.sh)
+if [[ ! -e "${tests[0]}" ]]; then
+    printf 'ERROR: no test scripts found in %s\n' "$TEST_DIR" >&2
+    exit 1
+fi
+
+passed=0
+failed=0
+
+for test_script in "${tests[@]}"; do
+    test_name="${test_script##*/}"
+    printf 'RUN  %s\n' "$test_name"
+
+    if "$test_script"; then
+        printf 'PASS %s\n' "$test_name"
+        passed=$((passed + 1))
+    else
+        status="$?"
+        printf 'FAIL %s (exit %s)\n' "$test_name" "$status" >&2
+        failed=$((failed + 1))
+    fi
+done
+
+printf '\nResult: %s passed, %s failed\n' "$passed" "$failed"
+[[ "$failed" -eq 0 ]]
